@@ -754,6 +754,50 @@ def is_test_intro_screen(s):
     return counter == "intro" or "testintronode" in step
 
 
+ADVANCE_NEXT_SECTION_JS = f"""(() => {{
+    if (document.querySelectorAll('ed-la-dropdownlist').length > 0) return 0;
+    const app = window.ng?.probe?.(document.querySelector('app'))?.componentInstance;
+    const onTestArea = Boolean(app?.isTestEnv) || /TestArea\\.html|\\/assessment/i.test(window.location?.href || '');
+    if (!onTestArea) return 0;
+    const nav = app?.navigationService;
+    const uList = nav?._unitsList;
+    const units = uList?.Children;
+    if (!nav || !Array.isArray(units) || !units.length || typeof nav.selectedChanged !== 'function') {{
+        return 0;
+    }}
+    {_SECTION_KEY_HELPER_JS}
+    const curIdx = resolveIdx(uList);
+    if (curIdx < 0 || curIdx + 1 >= units.length) return 0;
+    const cur = units[curIdx];
+    const nxt = units[curIdx + 1];
+    if (!nxt || nxt.NodeId === undefined || nxt.NodeId === null || nxt.NodeId === '') return 0;
+    const allowIncomplete = window.__edAllowIncompleteSection === true;
+    const prog = Number(cur?.Progress);
+    if (!allowIncomplete && Number.isFinite(prog) && prog < 0.999) return -1;
+    nxt.IsLocked = false;
+    try {{
+        nav.selectedChanged({{
+            nodeId: nxt.NodeId,
+            courseNodeType: uList.CourseNodeType || 2,
+            selectedIndex: curIdx + 1
+        }});
+        return 1;
+    }} catch (e) {{}}
+    return 0;
+}})()"""
+
+SECTION_INDEX_JS = """(() => {
+    const app = window.ng?.probe?.(document.querySelector('app'))?.componentInstance;
+    const u = app?.navigationService?._unitsList;
+    if (!u) return '-';
+    const idx = (typeof u.SelectedIndex === 'number') ? u.SelectedIndex : -1;
+    const name = u.SelectedNode?.Name ?? '';
+    const child = Array.isArray(u.Children) && idx >= 0 ? u.Children[idx] : null;
+    const prog = child?.Progress ?? '-';
+    return [idx, name, prog].join('|');
+})()"""
+
+
 def advance_next_part(t):
     """Cross multi-part Assessment Center `_lessonsList` boundaries within the current section and verify."""
     before = t.js(NAV_STATE_SIG_JS)
@@ -767,6 +811,43 @@ def advance_next_part(t):
         settle=0.1,
     )
     return after != before
+
+
+def advance_next_section(t):
+    """Cross an Assessment Center section boundary and verify it, refusing to skip a section.
+
+    Returns True only when the section index actually moved. A section with unanswered
+    questions is blocked unless ED_ALLOW_INCOMPLETE_SECTION=1 is set, so a section can
+    never be silently abandoned: that is exactly how a whole section gets submitted blank.
+    """
+    before = t.js(SECTION_INDEX_JS)
+    if os.environ.get("ED_ALLOW_INCOMPLETE_SECTION") == "1":
+        t.js("window.__edAllowIncompleteSection = true")
+    result = t.js(ADVANCE_NEXT_SECTION_JS)
+    if result == -1:
+        print(
+            "[AGENT-ACTION-REQUIRED] section still has unanswered questions; refusing to cross "
+            "the section boundary (set ED_ALLOW_INCOMPLETE_SECTION=1 to override)",
+            file=sys.stderr,
+        )
+        return False
+    if not result:
+        return False
+    after = poll.wait_until(
+        lambda: t.js(SECTION_INDEX_JS),
+        lambda v: v != before,
+        timeout=2.0,
+        interval=0.15,
+        settle=0.1,
+    )
+    if after == before:
+        print(
+            "[AGENT-ACTION-REQUIRED] section transition could not be verified; stopping instead "
+            "of continuing on an unknown section",
+            file=sys.stderr,
+        )
+        return False
+    return True
 
 
 def advance_test_intro(t):
@@ -1602,11 +1683,13 @@ def main(max_iter=120):
             if s.get("counter") and s.get("total") and s["counter"] == s["total"]:
                 nxt = solver.set_next_step(t)
                 time.sleep(2.0)
-                if cur_test_area and nxt in ("last step", "cannot advance step") and advance_next_part(t):
+                if cur_test_area and nxt in ("last step", "cannot advance step") and (
+                    advance_next_part(t) or advance_next_section(t)
+                ):
                     print("-- advanced to next assessment part", flush=True)
                     time.sleep(1.5)
                     prev = None
-            elif cur_test_area and advance_next_part(t):
+            elif cur_test_area and (advance_next_part(t) or advance_next_section(t)):
                 print("-- advanced to next assessment part", flush=True)
                 time.sleep(1.5)
                 prev = None
